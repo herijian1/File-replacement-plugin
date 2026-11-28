@@ -432,9 +432,92 @@ function redirect(p) {
 /** HTML 中的路径片段（排除引号、括号、空白、逗号、分号） */
 const TOKEN_RE = /[^"'()<>\s,;]+/g
 
+/* —— CSS 内联与 url() 重写 ——
+ *
+ * 背景：Yunzai 的 puppeteer 渲染器用 file:// 协议加载生成的 HTML，没有请求拦截，
+ * Chromium 直接读磁盘，不经过 Node fs。所以仅靠 fs 包装无法让 css 里的背景图等
+ * 资源（如 miao common.css 里的 url("./bg/bg-hydro.webp")）替换生效；而 rewriteHtml
+ * 只改写 HTML 文本，碰不到独立 css 文件的内容。
+ *
+ * 方案：在写入 temp/html 前，把 HTML 中 <link> 引用的、位于 plugins/ 下的 css
+ * 内联为 <style>，并把 css 里的 url() 重算路径基准（内联后基准从 css 目录变为
+ * html 目录）+ 有替换版本的指向 res。HTML 中原有的内联 <style> 同样处理。
+ */
+const CSS_URL_RE = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi
+const LINK_RE = /<link\b[^>]*>/gi
+const HREF_RE = /\bhref\s*=\s*["']([^"']+)["']/i
+const STYLE_BLOCK_RE = /<style\b[^>]*>([\s\S]*?)<\/style>/gi
+
+/** 把 url 字符串解析成绝对路径；无法识别返回 null */
+function resolveUrlAbs(url, baseDir) {
+  const raw = (url || "").trim()
+  if (!raw || raw.startsWith("#")) return null
+  if (/^(https?|data|blob|file):/i.test(raw)) return null
+  const hashIdx = raw.search(/[?#]/)
+  const pathPart = hashIdx === -1 ? raw : raw.slice(0, hashIdx)
+  if (pathPart.startsWith("/")) return path.resolve(rootDir, "." + pathPart)
+  if (path.isAbsolute(pathPart)) return pathPart
+  return path.resolve(baseDir, pathPart)
+}
+
+/**
+ * 把 css 文本里的 url() 重基准到 htmlDir，并把有替换版本的资源指向 res。
+ * @param {string} css  css 文本
+ * @param {string} cssDir  该 css 原本所在目录（用于解析其中的相对 url）
+ * @param {string} htmlDir  最终 html 所在目录（内联后的路径基准）
+ */
+function rewriteCssUrls(css, cssDir, htmlDir) {
+  return css.replace(CSS_URL_RE, (m, q, url) => {
+    const abs = resolveUrlAbs(url, cssDir)
+    if (!abs) return m
+    const target = state.byAbs.get(path.resolve(abs)) || abs
+    let rel
+    try {
+      rel = path.relative(htmlDir, target).split(path.sep).join("/")
+    } catch {
+      return m
+    }
+    /** 保留原 url 上的查询参数 / 锚点 */
+    const hashIdx = url.search(/[?#]/)
+    const suffix = hashIdx === -1 ? "" : url.slice(hashIdx)
+    return `url("${encodeURI(rel)}${suffix}")`
+  })
+}
+
+/** 把 HTML 中 <link> 引用的 plugins 下 css 内联为 <style> 并改写其中 url() */
+function inlineLinkedCss(html, htmlDir) {
+  return html.replace(LINK_RE, tag => {
+    const m = HREF_RE.exec(tag)
+    if (!m) return tag
+    const href = m[1].trim()
+    if (!/\.css(\?|#|$)/i.test(href)) return tag
+    if (/^(https?|data|blob):/i.test(href)) return tag
+    const abs = resolveUrlAbs(href, htmlDir)
+    if (!abs) return tag
+    const relToRoot = path.relative(rootDir, abs).split(path.sep).join("/")
+    if (!relToRoot.startsWith("plugins/")) return tag
+    /** 走包装后的 fs：若 res 里有同名 css 会自动读替换版 */
+    let css
+    try {
+      css = fs.readFileSync(abs, "utf8")
+    } catch {
+      return tag
+    }
+    return `<style>${rewriteCssUrls(css, path.dirname(abs), htmlDir)}</style>`
+  })
+}
+
+/** 改写 HTML 中已有的内联 <style> 块里的 url() */
+function inlineStyleBlocks(html, htmlDir) {
+  return html.replace(STYLE_BLOCK_RE, (tag, css) => tag.replace(css, rewriteCssUrls(css, htmlDir, htmlDir)))
+}
+
 /** 把 HTML 里对插件资源的引用改写到替换文件 */
 export function rewriteHtml(html, htmlDir) {
   if (!state.byRel.size || !html.includes("plugins")) return html
+  /** 先处理 HTML 里已有的内联 <style>，再把 <link> 的 css 内联进来（已带 url 重写） */
+  html = inlineStyleBlocks(html, htmlDir)
+  html = inlineLinkedCss(html, htmlDir)
   return html.replace(TOKEN_RE, token => {
     if (!token.includes("plugins")) return token
     /** http(s)/data/blob 等外部引用不做处理 */

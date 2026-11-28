@@ -69,7 +69,8 @@ Yunzai/
 | --- | --- |
 | `fs.readFileSync` / `fs.readFile` / `fs.promises.readFile` / `createReadStream` | ✅ |
 | `fs.existsSync` / `statSync` / `lstatSync` / `accessSync` / `stat` / `access`（含 promises 版） | ✅ |
-| 渲染模板生成的 HTML 中对插件资源的引用（面板图片、css 等） | ✅ |
+| 渲染模板生成的 HTML 中对插件资源的引用（面板图片等） | ✅ |
+| 面板 css 里通过 `url()` 引用的资源（如 miao `common.css` 的 `background-image: url("./bg/bg-hydro.webp")` 背景图、字体等） | ✅（渲染时把 `plugins/` 下的 css 内联进 HTML 并重写其中 `url()`） |
 | `import()` 加载的 js / json 模块（如 miao 的 `resources/meta-*/**.js`） | ✅（需 Node ≥ 20.6） |
 | 写入已被替换的文件（写入 `res` 中的替换文件，保持两侧一致） | ✅ |
 | 通过 `segment.image(路径)` 发送的图片（适配器读取文件时） | ✅ |
