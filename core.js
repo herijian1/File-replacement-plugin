@@ -20,6 +20,7 @@ const WATCH_DEBOUNCE = 500
 const ORIG_KEY = Symbol.for("FileReplacementPlugin.orig")
 const STATE_KEY = Symbol.for("FileReplacementPlugin.state")
 const ESM_FLAG = Symbol.for("FileReplacementPlugin.esmHook")
+const PRELOAD_FLAG = Symbol.for("FileReplacementPlugin.preloaded")
 
 const _url = new URL(import.meta.url)
 _url.search = ""
@@ -709,4 +710,9 @@ export function getCount() {
 /** 是否已安装 */
 export function isInstalled() {
   return state.installed
+}
+
+/** 是否通过 --import preload.mjs 在启动时预加载了 ESM 钩子（决定 js 替换能否冷启动生效） */
+export function isEsmPreloaded() {
+  return !!globalThis[PRELOAD_FLAG]
 }

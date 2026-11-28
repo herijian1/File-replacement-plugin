@@ -19,6 +19,7 @@ import {
   refresh,
   getEntries,
   isInstalled,
+  isEsmPreloaded,
   checkOriginalUpdates,
   setOnOrigUpdate,
   pluginDir,
@@ -52,6 +53,18 @@ if (typeof logger !== "undefined" && logger?.info) {
       `${info.watching ? "" : "（未启用 res 自动监听，请发送 #替换重载 手动刷新）"}` +
       `${info.watchingOrig ? `，原文件更新监测已开启（cron: ${UPDATE_CRON}）` : "（原文件更新监测未启用）"}`
   )
+}
+
+/** 有 js/json 替换但未用 --import 预加载时，冷启动会加载原版，这里明确提醒主人 */
+if (!isEsmPreloaded()) {
+  const jsEntries = getEntries().filter(e => /\.(js|json|mjs|cjs)(\?|#|$)/i.test(e))
+  if (jsEntries.length && typeof logger !== "undefined" && logger?.warn) {
+    logger.warn(
+      `[文件替换] 检测到 ${jsEntries.length} 个 .js/.json 替换项，但未使用 --import 预加载；` +
+        `冷启动时这些 js 替换可能不生效（仍加载原版）。请在 Yunzai 启动命令中加入：` +
+        `--import ./plugins/${pluginName}/preload.mjs（需 Node >= 20.6）`
+    )
+  }
 }
 
 /* ---------- 给主人发提醒 ---------- */
