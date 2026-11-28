@@ -11,6 +11,7 @@
  */
 import fs from "node:fs"
 import path from "node:path"
+import crypto from "node:crypto"
 import { fileURLToPath } from "node:url"
 
 /** 文件事件防抖时间（毫秒），避免短时间内多次扫描 */
@@ -35,6 +36,8 @@ const state = (globalThis[STATE_KEY] ??= {
   byAbs: new Map(),
   /** plugins/xxx 形式的相对路径 -> 替换文件绝对路径 */
   byRel: new Map(),
+  /** 原文件绝对路径 -> plugins/xxx 相对路径（反向查找用） */
+  byOrigRel: new Map(),
   /** 当前替换项（用于列表展示） */
   entries: [],
   signature: "",
@@ -47,6 +50,19 @@ const state = (globalThis[STATE_KEY] ??= {
   watchTimer: null,
   /** 是否成功启动了监听 */
   watching: false,
+  /** 是否成功启动了原文件监听 */
+  watchingOrig: false,
+  /** —— 原文件更新监测 —— */
+  /** 原文件绝对路径 -> { size, mtime, hash, exists } 基线签名 */
+  origSigs: new Map(),
+  /** 基线签名是否已从持久化文件载入 */
+  origSigLoaded: false,
+  /** 监听原插件目录的 chokidar 实例 */
+  origWatcher: null,
+  /** 原文件变更检测防抖定时器 */
+  origWatchTimer: null,
+  /** 原文件发生变动时的回调（由 index 注入，用于提醒主人） */
+  onOrigUpdate: null,
 })
 
 /** 捕获并保存原始 fs 方法，只捕获一次 */
@@ -92,6 +108,7 @@ function scanRes() {
   const orig = fs[ORIG_KEY]
   const byAbs = new Map()
   const byRel = new Map()
+  const byOrigRel = new Map()
   const sig = []
 
   const walk = (dir, rel) => {
@@ -112,8 +129,10 @@ function scanRes() {
       if (!item.isFile()) continue
       /** res/plugins/xxx 与 res/xxx 都指向 plugins/xxx */
       const relKey = itemRel.startsWith("plugins/") ? itemRel : `plugins/${itemRel}`
-      byAbs.set(path.resolve(rootDir, relKey), itemAbs)
+      const origAbs = path.resolve(rootDir, relKey)
+      byAbs.set(origAbs, itemAbs)
       byRel.set(relKey, itemAbs)
+      byOrigRel.set(origAbs, relKey)
       try {
         const st = orig.statSync(itemAbs)
         sig.push(`${relKey}:${st.size}:${st.mtimeMs}`)
@@ -125,12 +144,15 @@ function scanRes() {
 
   state.byAbs = byAbs
   state.byRel = byRel
+  state.byOrigRel = byOrigRel
   state.entries = [...byRel.keys()].sort()
   const signature = sig.sort().join("\n")
   if (signature !== state.signature) {
     state.signature = signature
     clearTplCache()
   }
+  /** 替换项变化后，把原文件基线与新的替换集合对齐 */
+  syncTracked()
   return byAbs.size
 }
 
@@ -180,6 +202,207 @@ async function startWatcher() {
     .on("unlinkDir", () => scheduleRefresh())
     .on("addDir", () => scheduleRefresh())
   state.watcher = watcher
+  return true
+}
+
+/* ==========================================================================
+ * 原文件更新监测
+ *
+ * 目的：用户用 res 里的文件替换原插件文件，以避免直接改原插件导致 git pull 冲突。
+ * 但原插件更新（git pull）后，被替换的那个原文件可能已经变了，用户却不知情——
+ * 此时继续用旧的替换文件可能掩盖了上游更新。因此只监测「当前正在被替换的原文件」，
+ * 一旦其内容发生变动就提醒主人。其它未被替换的文件变动一律忽略。
+ *
+ * 实现：
+ *  - 基线签名 = size + mtime，疑似变动时再用 sha1 内容哈希确认（排除 touch 等误报）
+ *  - 基线持久化到本地 JSON，bot 重启后仍能识别离线期间的改动
+ *  - 双通道检测：chokidar 实时监听 plugins 目录（过滤出被替换文件）+ cron 定时复查
+ *  - 读取原文件必须用「未被包装的原始 fs」，否则会读到替换文件本身
+ * ========================================================================== */
+
+/** 基线签名持久化目录 / 文件（放在 Bot 根目录的 data 下，不进插件仓库） */
+const SIG_DIR = path.join(rootDir, "data", "file-replacement")
+const SIG_FILE = path.join(SIG_DIR, "orig-signatures.json")
+
+/** 从持久化文件载入基线签名（只载入一次） */
+function loadOrigSigs() {
+  if (state.origSigLoaded) return
+  state.origSigLoaded = true
+  const orig = fs[ORIG_KEY]
+  try {
+    const raw = orig.readFileSync(SIG_FILE, "utf8")
+    const obj = JSON.parse(raw)
+    state.origSigs = new Map(Object.entries(obj))
+  } catch {
+    state.origSigs = new Map()
+  }
+}
+
+/** 防抖写回基线签名 */
+let saveTimer = null
+function saveOrigSigs() {
+  if (saveTimer) clearTimeout(saveTimer)
+  saveTimer = setTimeout(() => {
+    saveTimer = null
+    const orig = fs[ORIG_KEY]
+    try {
+      orig.mkdirSync(SIG_DIR, { recursive: true })
+      const obj = {}
+      for (const [k, v] of state.origSigs) obj[k] = v
+      orig.writeFileSync(SIG_FILE, JSON.stringify(obj, null, 2))
+    } catch {}
+  }, 300)
+}
+
+/** 用未被包装的原始 fs 计算文件 sha1（文件不存在返回空串） */
+function hashFile(abs) {
+  const orig = fs[ORIG_KEY]
+  try {
+    const data = orig.readFileSync(abs)
+    return crypto.createHash("sha1").update(data).digest("hex")
+  } catch {
+    return ""
+  }
+}
+
+/** 用未被包装的原始 fs 取原文件当前状态 */
+function currentSig(abs) {
+  const orig = fs[ORIG_KEY]
+  try {
+    const st = orig.statSync(abs)
+    if (!st.isFile()) return { exists: false }
+    return { exists: true, size: st.size, mtime: st.mtimeMs }
+  } catch {
+    return { exists: false }
+  }
+}
+
+/** 原文件绝对路径 -> plugins/xxx 相对路径 */
+function relOfOrig(origAbs) {
+  return state.byOrigRel.get(origAbs) || ""
+}
+
+/**
+ * 把基线签名的键集合与当前替换项（byAbs）对齐：
+ *  - 不再被替换的原文件：从基线中移除
+ *  - 新加入替换的原文件：以当前状态建立基线（静默，不提醒，因为是用户刚放进来的）
+ *  - 已在基线中的原文件：保留旧签名，留给 checkOriginalUpdates 去比对
+ * 在每次 scanRes 之后调用。
+ */
+function syncTracked() {
+  loadOrigSigs()
+  const tracked = new Set(state.byAbs.keys())
+  let changed = false
+  for (const k of [...state.origSigs.keys()]) {
+    if (!tracked.has(k)) {
+      state.origSigs.delete(k)
+      changed = true
+    }
+  }
+  for (const origAbs of tracked) {
+    if (state.origSigs.has(origAbs)) continue
+    const cur = currentSig(origAbs)
+    state.origSigs.set(origAbs, {
+      size: cur.size ?? 0,
+      mtime: cur.mtime ?? 0,
+      hash: cur.exists ? hashFile(origAbs) : "",
+      exists: !!cur.exists,
+    })
+    changed = true
+  }
+  if (changed) saveOrigSigs()
+}
+
+/**
+ * 检查所有被替换的原文件是否发生了变动，返回变动列表。
+ * 会更新基线并持久化，因此同一版本的变动只会报告一次。
+ * @returns {Array<{origAbs:string, rel:string, repl:string, reason:'changed'|'added'|'removed'}>}
+ */
+export function checkOriginalUpdates() {
+  loadOrigSigs()
+  syncTracked()
+  const changes = []
+  let modified = false
+  for (const [origAbs, saved] of state.origSigs) {
+    const cur = currentSig(origAbs)
+    if (!cur.exists && !saved.exists) continue
+
+    if (!cur.exists && saved.exists) {
+      changes.push({ origAbs, reason: "removed" })
+      state.origSigs.set(origAbs, { ...saved, exists: false })
+      modified = true
+      continue
+    }
+    if (cur.exists && !saved.exists) {
+      const hash = hashFile(origAbs)
+      changes.push({ origAbs, reason: "added" })
+      state.origSigs.set(origAbs, { size: cur.size, mtime: cur.mtime, hash, exists: true })
+      modified = true
+      continue
+    }
+    // 两边都存在：先比 size+mtime，疑似变动再比内容哈希，避免 mtime 抖动误报
+    const statSame = cur.size === saved.size && Math.abs(cur.mtime - (saved.mtime || 0)) < 1
+    if (!statSame) {
+      const hash = hashFile(origAbs)
+      const contentChanged = hash !== (saved.hash || "")
+      state.origSigs.set(origAbs, { size: cur.size, mtime: cur.mtime, hash, exists: true })
+      modified = true
+      if (contentChanged) changes.push({ origAbs, reason: "changed" })
+    }
+  }
+  if (modified) saveOrigSigs()
+  return changes.map(c => ({
+    ...c,
+    rel: relOfOrig(c.origAbs),
+    repl: state.byAbs.get(c.origAbs),
+  }))
+}
+
+/** 注入原文件变动回调（index 用它来给主人发提醒） */
+export function setOnOrigUpdate(fn) {
+  state.onOrigUpdate = typeof fn === "function" ? fn : null
+}
+
+/** 原文件变动后防抖触发一次检测 + 回调 */
+function scheduleOrigCheck() {
+  if (state.origWatchTimer) clearTimeout(state.origWatchTimer)
+  state.origWatchTimer = setTimeout(async () => {
+    state.origWatchTimer = null
+    const changes = checkOriginalUpdates()
+    if (changes.length && typeof state.onOrigUpdate === "function") {
+      try {
+        await state.onOrigUpdate(changes)
+      } catch {}
+    }
+  }, 1000)
+}
+
+/**
+ * 用 chokidar 监听 plugins 目录，仅过滤出「当前正在被替换的原文件」的事件，
+ * 实时触发变动检测（无需等到下一次 cron）。
+ */
+async function startOrigWatcher() {
+  if (state.origWatcher) return true
+  let chokidar
+  try {
+    chokidar = (await import("chokidar")).default
+  } catch {
+    return false
+  }
+  const pluginsDir = path.join(rootDir, "plugins")
+  const watcher = chokidar.watch(pluginsDir, {
+    ignored: /(^|[/\\])\./,
+    persistent: true,
+    ignoreInitial: true,
+    awaitWriteFinish: { stabilityThreshold: 300, pollInterval: 100 },
+  })
+  const handler = p => {
+    const abs = path.resolve(p)
+    if (!state.byAbs.has(abs)) return
+    scheduleOrigCheck()
+  }
+  watcher.on("change", handler).on("unlink", handler).on("add", handler)
+  state.origWatcher = watcher
   return true
 }
 
@@ -314,7 +537,7 @@ async function registerEsmHook() {
 
 /**
  * 安装替换功能（可重复调用，热重载安全）
- * @returns {Promise<{count: number, esm: boolean, resDir: string, pluginDir: string, watching: boolean}>}
+ * @returns {Promise<{count: number, esm: boolean, resDir: string, pluginDir: string, watching: boolean, watchingOrig: boolean}>}
  */
 export async function install() {
   const orig = captureOrig()
@@ -329,7 +552,16 @@ export async function install() {
   }
   /** 监听 res 目录变化，自动更新替换映射（不影响消息响应延迟） */
   state.watching = await startWatcher()
-  return { count: state.byAbs.size, esm: state.esm === true, resDir, pluginDir, watching: state.watching === true }
+  /** 监听原插件目录，被替换的原文件发生变动时提醒主人 */
+  state.watchingOrig = await startOrigWatcher()
+  return {
+    count: state.byAbs.size,
+    esm: state.esm === true,
+    resDir,
+    pluginDir,
+    watching: state.watching === true,
+    watchingOrig: state.watchingOrig === true,
+  }
 }
 
 /** 卸载替换功能，恢复原始 fs 方法 */
@@ -339,6 +571,7 @@ export function uninstall() {
   state.installed = false
   state.byAbs = new Map()
   state.byRel = new Map()
+  state.byOrigRel = new Map()
   state.entries = []
   state.signature = ""
   if (state.watchTimer) {
@@ -350,6 +583,16 @@ export function uninstall() {
     state.watcher = null
   }
   state.watching = false
+  /** 关闭原文件监听；基线签名保留（已持久化），热重载后继续生效 */
+  if (state.origWatchTimer) {
+    clearTimeout(state.origWatchTimer)
+    state.origWatchTimer = null
+  }
+  if (state.origWatcher) {
+    state.origWatcher.close().catch(() => {})
+    state.origWatcher = null
+  }
+  state.watchingOrig = false
 
   const P = fs.promises
   fs.readFileSync = orig.readFileSync
