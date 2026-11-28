@@ -265,12 +265,28 @@ export class FileReplacement extends plugin {
     } else {
       lines.push("")
       for (const it of d.items.slice(0, 20)) {
-        lines.push(`${it.redirected ? "✅" : "❌"} ${it.rel}`)
-        if (!it.origExists) lines.push("    原文件不存在（运行目录或插件名可能不对）")
-        else if (!it.replExists) lines.push("    替换文件不存在")
-        else if (!it.redirected) lines.push("    fs 拦截未命中该路径（映射键与插件实际读取路径不一致）")
+        lines.push(`${it.effective ? "✅" : "❌"} ${it.rel}`)
+        if (!it.origExists) {
+          lines.push("    原插件里不存在这个文件，该替换不会生效（多半是 res 里少了一层目录）")
+          if (it.suggestions?.length) {
+            lines.push("    可能应为：")
+            for (const s of it.suggestions) {
+              lines.push(`      plugins/${path.relative(path.join(d.cwd, "plugins"), s).split(path.sep).join("/")}`)
+            }
+          }
+        } else if (!it.replExists) {
+          lines.push("    替换文件不存在")
+        } else if (!it.redirected) {
+          lines.push("    fs 拦截未命中该路径（映射键与插件实际读取路径不一致）")
+        }
       }
       if (d.items.length > 20) lines.push(`... 其余 ${d.items.length - 20} 项省略`)
+      const jsItems = d.items.filter(it => /\.(js|json|mjs|cjs)$/i.test(it.rel || ""))
+      if (jsItems.length && !d.preloaded) {
+        lines.push("", "⚠ 有 js/json 替换项，但未用 --import 预加载")
+        lines.push("  冷启动时 miao 会先加载原版并缓存，替换不生效")
+        lines.push(`  启动命令加：--import ./plugins/${pluginName}/preload.mjs`)
+      }
     }
     return this.reply(lines.join("\n"))
   }

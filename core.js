@@ -717,6 +717,46 @@ export function getCount() {
 }
 
 /**
+ * 在原插件目录里按文件名查找「可能的正确路径」，用于提示用户放错层级。
+ * 例如替换文件放在 resources/common/bg-hydro.webp，但真实文件在 resources/common/bg/bg-hydro.webp。
+ * 有扫描上限，避免在超大资源目录上卡住。
+ */
+function findSameNameCandidates(rel, limit = 3) {
+  const orig = fs[ORIG_KEY]
+  if (!orig) return []
+  const seg = String(rel || "").split("/")
+  if (seg[0] !== "plugins" || !seg[1]) return []
+  const base = seg[seg.length - 1]
+  if (!base) return []
+  const pluginRoot = path.join(rootDir, "plugins", seg[1])
+  const out = []
+  let scanned = 0
+  const walk = (dir, depth) => {
+    if (out.length >= limit || scanned > 20000 || depth > 12) return
+    let list
+    try {
+      list = orig.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const it of list) {
+      if (out.length >= limit || scanned > 20000) return
+      if (it.name.startsWith(".") || it.name === "node_modules") continue
+      const abs = path.join(dir, it.name)
+      if (it.isDirectory()) {
+        walk(abs, depth + 1)
+        continue
+      }
+      if (!it.isFile()) continue
+      scanned++
+      if (it.name === base) out.push(abs)
+    }
+  }
+  walk(pluginRoot, 0)
+  return out
+}
+
+/**
  * 诊断信息：用于在真实服务器上定位「替换不生效」发生在哪一步。
  * 关键校验：用「已包装的 fs」读取原路径，是否真的返回了替换文件的内容。
  * @returns {object}
@@ -748,13 +788,19 @@ export function diagnose() {
     try {
       if (replExists) redirected = fs.readFileSync(origAbs).equals(orig.readFileSync(replAbs))
     } catch {}
+    const rel = state.byOrigRel.get(origAbs)
+    /** 原文件不存在时，这个替换对真实插件毫无作用，即便 fs 重定向也算不上生效 */
+    const effective = origExists && replExists && redirected
     items.push({
-      rel: state.byOrigRel.get(origAbs),
+      rel,
       origAbs,
       replAbs,
       origExists,
       replExists,
       redirected,
+      effective,
+      /** 放错层级时给出候选路径（相对 plugins/xxx） */
+      suggestions: origExists ? [] : findSameNameCandidates(rel),
       origSize,
       replSize,
     })
