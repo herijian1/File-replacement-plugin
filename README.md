@@ -79,6 +79,7 @@ node --import ./plugins/File-replacement-plugin/preload.mjs app
 | `#替换列表` | 查看当前所有替换项 |
 | `#替换重载` | 立即重新读取 `res` 目录 |
 | `#替换检查更新` | 立即复查被替换的原文件是否有变动，有变动则提醒主人 |
+| `#替换诊断` | 输出运行环境（Node、运行目录、res 绝对路径、是否预加载）以及每一替换项的真实生效状态，用于排查「放了文件却没生效」 |
 
 ## 生效范围
 
@@ -87,7 +88,7 @@ node --import ./plugins/File-replacement-plugin/preload.mjs app
 | `fs.readFileSync` / `fs.readFile` / `fs.promises.readFile` / `createReadStream` | ✅ |
 | `fs.existsSync` / `statSync` / `lstatSync` / `accessSync` / `stat` / `access`（含 promises 版） | ✅ |
 | 渲染模板生成的 HTML 中对插件资源的引用（面板图片等） | ✅ |
-| 面板 css 里通过 `url()` 引用的资源（如 miao `common.css` 的 `background-image: url("./bg/bg-hydro.webp")` 背景图、字体等） | ✅（渲染时把 `plugins/` 下的 css 内联进 HTML 并重写其中 `url()`） |
+| 面板 css 里通过 `url()` 引用的资源（如 miao `common.css` 的 `background-image: url("./bg/bg-hydro.webp")` 背景图、字体等） | ✅（渲染时把 `plugins/` 下的 css 内联进 HTML 并重写其中 `url()`；`href` 为相对路径、绝对路径或 `file://` 均可） |
 | `import()` 加载的 js / json 模块（如 `miao-plugin/apps/profile.js`、`resources/meta-*/**.js`） | ✅（需 Node ≥ 20.6；冷启动生效需用 `--import preload.mjs` 预加载，见上文） |
 | 写入已被替换的文件（写入 `res` 中的替换文件，保持两侧一致） | ✅ |
 | 通过 `segment.image(路径)` 发送的图片（适配器读取文件时） | ✅ |

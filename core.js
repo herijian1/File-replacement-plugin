@@ -449,13 +449,22 @@ const LINK_RE = /<link\b[^>]*>/gi
 const HREF_RE = /\bhref\s*=\s*["']([^"']+)["']/i
 const STYLE_BLOCK_RE = /<style\b[^>]*>([\s\S]*?)<\/style>/gi
 
-/** 把 url 字符串解析成绝对路径；无法识别返回 null */
+/** 把 url 字符串解析成本地绝对路径；无法识别 / 非本地资源返回 null */
 function resolveUrlAbs(url, baseDir) {
   const raw = (url || "").trim()
-  if (!raw || raw.startsWith("#")) return null
-  if (/^(https?|data|blob|file):/i.test(raw)) return null
+  if (!raw || raw.startsWith("#") || raw.startsWith("//")) return null
   const hashIdx = raw.search(/[?#]/)
   const pathPart = hashIdx === -1 ? raw : raw.slice(0, hashIdx)
+  /** file:// 协议：部分 Yunzai 版本（如 v3）的 _res_path 是 file:// URL，需转成本地路径 */
+  if (/^file:/i.test(raw)) {
+    try {
+      return fileURLToPath(pathPart)
+    } catch {
+      return null
+    }
+  }
+  /** 其它协议（http/https/data/blob 等）不是本地资源 */
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return null
   if (pathPart.startsWith("/")) return path.resolve(rootDir, "." + pathPart)
   if (path.isAbsolute(pathPart)) return pathPart
   return path.resolve(baseDir, pathPart)
@@ -705,6 +714,69 @@ export function getEntries() {
 /** 当前替换项数量 */
 export function getCount() {
   return state.byAbs.size
+}
+
+/**
+ * 诊断信息：用于在真实服务器上定位「替换不生效」发生在哪一步。
+ * 关键校验：用「已包装的 fs」读取原路径，是否真的返回了替换文件的内容。
+ * @returns {object}
+ */
+export function diagnose() {
+  const orig = fs[ORIG_KEY] || {}
+  const items = []
+  for (const [origAbs, replAbs] of state.byAbs) {
+    let origExists = false
+    let replExists = false
+    let redirected = false
+    let origSize = -1
+    let replSize = -1
+    try {
+      const st = orig.statSync(origAbs)
+      if (st.isFile()) {
+        origExists = true
+        origSize = st.size
+      }
+    } catch {}
+    try {
+      const st = orig.statSync(replAbs)
+      if (st.isFile()) {
+        replExists = true
+        replSize = st.size
+      }
+    } catch {}
+    /** 通过包装后的 fs 读原路径：若等于替换文件内容，说明拦截生效 */
+    try {
+      if (replExists) redirected = fs.readFileSync(origAbs).equals(orig.readFileSync(replAbs))
+    } catch {}
+    items.push({
+      rel: state.byOrigRel.get(origAbs),
+      origAbs,
+      replAbs,
+      origExists,
+      replExists,
+      redirected,
+      origSize,
+      replSize,
+    })
+  }
+  /** res 下的一级子目录（用户最容易放错层级的地方） */
+  let resTop = []
+  try {
+    resTop = orig.readdirSync(resDir, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name)
+  } catch {}
+  return {
+    cwd: rootDir,
+    pluginDir,
+    resDir,
+    node: process.version,
+    installed: state.installed,
+    esm: state.esm === true,
+    preloaded: !!globalThis[PRELOAD_FLAG],
+    watching: state.watching === true,
+    count: state.byAbs.size,
+    resTop,
+    items,
+  }
 }
 
 /** 是否已安装 */

@@ -20,7 +20,12 @@
  */
 import { register } from "node:module"
 
-await register(new URL("./loader.mjs", import.meta.url), import.meta.url)
-/** 标记已预加载：让 core.js 不再重复注册，让 index.js 给出准确提示 */
-globalThis[Symbol.for("FileReplacementPlugin.esmHook")] = true
-globalThis[Symbol.for("FileReplacementPlugin.preloaded")] = true
+if (typeof register === "function") {
+  await register(new URL("./loader.mjs", import.meta.url), import.meta.url)
+  /** 标记已预加载：让 core.js 不再重复注册，让 index.js 给出准确提示 */
+  globalThis[Symbol.for("FileReplacementPlugin.esmHook")] = true
+  globalThis[Symbol.for("FileReplacementPlugin.preloaded")] = true
+} else {
+  /** Node < 20.6：无 module.register，不致命，仅 js 模块替换不可用 */
+  console.warn("[文件替换] 当前 Node 版本不支持 module.register（需 >= 20.6），js 模块替换不可用")
+}

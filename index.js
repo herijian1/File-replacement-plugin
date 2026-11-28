@@ -22,6 +22,7 @@ import {
   isEsmPreloaded,
   checkOriginalUpdates,
   setOnOrigUpdate,
+  diagnose,
   pluginDir,
 } from "./core.js"
 
@@ -48,10 +49,18 @@ const UPDATE_NOTIFY = cfg.origUpdateNotify !== false
 const info = await install()
 if (typeof logger !== "undefined" && logger?.info) {
   logger.info(
-    `文件替换插件已加载，替换项 ${info.count} 个，目录：plugins/${pluginName}/res` +
-      `${info.esm ? "" : "（当前 Node 版本不支持 js 模块替换）"}` +
-      `${info.watching ? "" : "（未启用 res 自动监听，请发送 #替换重载 手动刷新）"}` +
-      `${info.watchingOrig ? `，原文件更新监测已开启（cron: ${UPDATE_CRON}）` : "（原文件更新监测未启用）"}`
+    `文件替换插件已加载，替换项 ${info.count} 个，res 目录：${info.resDir}`
+  )
+  if (info.count === 0) {
+    logger.warn(
+      `[文件替换] 未识别到任何替换文件。请把文件放到：${info.resDir}/<插件名>/<插件内相对路径>，` +
+        `例如 res/miao-plugin/resources/...（注意 res 下要有 miao-plugin 这一层）。` +
+        `放好后发送 #替换重载 或 #替换诊断 查看状态。`
+    )
+  }
+  logger.info(
+    `文件替换：js 模块钩子${info.esm ? "已注册" : "未注册"}、${isEsmPreloaded() ? "已通过 --import 预加载" : "未通过 --import 预加载"}` +
+      `；res 监听${info.watching ? "已开启" : "未开启"}；原文件更新监测${info.watchingOrig ? "已开启" : "未开启"}`
   )
 }
 
@@ -156,6 +165,7 @@ export class FileReplacement extends plugin {
         { reg: "^#替换列表$", fnc: "listReplacement", permission: "master" },
         { reg: "^#替换重载$", fnc: "reloadReplacement", permission: "master" },
         { reg: "^#替换检查更新$", fnc: "checkOrigUpdate", permission: "master" },
+        { reg: "^#替换诊断$", fnc: "diagnoseReplacement", permission: "master" },
       ],
     })
 
@@ -230,5 +240,38 @@ export class FileReplacement extends plugin {
     const msg = formatChanges(changes)
     if (UPDATE_NOTIFY) await notifyMaster(msg)
     return this.reply(msg)
+  }
+
+  /** #替换诊断：输出运行环境与每项替换的真实生效情况，用于排查不生效 */
+  async diagnoseReplacement() {
+    refresh()
+    const d = diagnose()
+    const lines = [
+      "【文件替换 · 诊断】",
+      `Node：${d.node}`,
+      `运行目录：${d.cwd}`,
+      `插件目录：${d.pluginDir}`,
+      `res 目录：${d.resDir}`,
+      `fs 拦截：${d.installed ? "已启用" : "未启用（插件可能未加载）"}`,
+      `js 模块钩子：${d.esm ? "已注册" : "未注册（Node<20.6 或注册失败）"}`,
+      `--import 预加载：${d.preloaded ? "是" : "否（js 替换冷启动不生效）"}`,
+      `res 一级子目录：${d.resTop.length ? d.resTop.join("、") : "（空）"}`,
+      `替换项：${d.count} 个`,
+    ]
+    if (!d.count) {
+      lines.push("", "⚠ 没有识别到任何替换文件。请确认文件放在：")
+      lines.push(`${d.resDir}/<插件名>/<插件内相对路径>`)
+      lines.push("例如：res 目录下应存在 miao-plugin 文件夹")
+    } else {
+      lines.push("")
+      for (const it of d.items.slice(0, 20)) {
+        lines.push(`${it.redirected ? "✅" : "❌"} ${it.rel}`)
+        if (!it.origExists) lines.push("    原文件不存在（运行目录或插件名可能不对）")
+        else if (!it.replExists) lines.push("    替换文件不存在")
+        else if (!it.redirected) lines.push("    fs 拦截未命中该路径（映射键与插件实际读取路径不一致）")
+      }
+      if (d.items.length > 20) lines.push(`... 其余 ${d.items.length - 20} 项省略`)
+    }
+    return this.reply(lines.join("\n"))
   }
 }
